@@ -508,61 +508,156 @@ function getSignal(ind){
   return{sig:'HOLD',conf:Math.min(conf,62)};
 }
 
-// ====== TRADE ======
-function openTrade(dir,src='auto'){
-  if(trade)return;
-  const ep=price;
-  const atr=calcATR(priceHist);
-  const slDist=Math.max(atr*1.3,price*0.004);
-  const tpDist=slDist*rrMult;
-  const sl=dir==='BUY'?+(ep-slDist).toFixed(2):+(ep+slDist).toFixed(2);
-  const tp=dir==='BUY'?+(ep+tpDist).toFixed(2):+(ep-tpDist).toFixed(2);
-  trade={dir,ep,sl,tp,trailSL:sl};
-  tradeCount++;
-  const slUsd=(Math.abs(ep-sl)*0.01*100).toFixed(2);
-  const tpUsd=(Math.abs(tp-ep)*0.01*100).toFixed(2);
-  document.getElementById('trade-cnt').textContent=tradeCount;
-  document.getElementById('entry-v').textContent=ep.toFixed(2);
-  document.getElementById('entry-s').textContent=dir+' · '+src.toUpperCase();
-  document.getElementById('sl-v').textContent=sl.toFixed(2);document.getElementById('sl-v').style.color='#f87171';
-  document.getElementById('sl-s').textContent='–$'+slUsd;
-  document.getElementById('tp-v').textContent=tp.toFixed(2);document.getElementById('tp-v').style.color='#22c55e';
-  document.getElementById('tp-s').textContent='+$'+tpUsd;
-  document.getElementById('btn-close').disabled=false;
-  document.getElementById('btn-buy').disabled=true;
-  document.getElementById('btn-sell').disabled=true;
-  document.getElementById('pos-bar').innerHTML=`<span style="font-size:10px;color:${dir==='BUY'?'#22c55e':'#f87171'}"><span class="sdot" style="background:${dir==='BUY'?'#22c55e':'#ef4444'}"></span>${dir} @ ${ep.toFixed(2)} · SL ${sl.toFixed(2)} · TP ${tp.toFixed(2)}</span><span style="font-size:9px;color:var(--color-text-secondary)">${src} · 0.01 lot</span>`;
-  addLog(`${src.toUpperCase()} ${dir} @ ${ep.toFixed(2)} | SL ${sl.toFixed(2)} (–$${slUsd}) | TP ${tp.toFixed(2)} (+$${tpUsd})`,dir==='BUY'?'ok':'wrn');
+// ====== OANDA ORDER EXECUTION ======
+let oandaTradeId = null; // stores the real OANDA trade ID
+
+async function oandaRequest(method, path, body=null){
+  const opts = {
+    method,
+    headers:{
+      'Authorization': 'Bearer ' + OANDA_TOKEN,
+      'Content-Type': 'application/json'
+    }
+  };
+  if(body) opts.body = JSON.stringify(body);
+  const r = await fetch(OANDA_BASE + path, opts);
+  const d = await r.json();
+  if(!r.ok) throw new Error(d.errorMessage || d.message || JSON.stringify(d).slice(0,120));
+  return d;
 }
 
-function closeTrade(reason){
-  if(!trade)return;
-  const{dir,ep,tp}=trade;
-  let closeP=price;
-  if(reason==='TP')closeP=tp;
-  else if(reason==='SL')closeP=trade.trailSL;
-  const pnl=dir==='BUY'?(closeP-ep)*0.01*100:(ep-closeP)*0.01*100;
-  balance+=pnl;totalPnl+=pnl;
-  if(pnl>0){wins++;winCnt++;sumWin+=pnl;if(pnl>bestWin)bestWin=pnl;}
-  else{lossCnt++;sumLoss+=Math.abs(pnl);if(pnl<worstLoss)worstLoss=pnl;}
-  if(balance>maxBal)maxBal=balance;
-  const dd=(maxBal-balance)/maxBal*100;if(dd>maxDD)maxDD=dd;
-  equityHist.push(+balance.toFixed(2));
-  tradeHistory.unshift({n:tradeCount,dir,ep:ep.toFixed(2),cp:closeP.toFixed(2),reason,pnl:+pnl.toFixed(2),pips:+(Math.abs(closeP-ep)*10).toFixed(1)});
-  trade=null;cooldown=cooldownTicks;
-  const fmt=n=>(n>=0?'+$':'-$')+Math.abs(n).toFixed(2);
-  const wr=tradeCount>0?Math.round(wins/tradeCount*100)+'%':'—';
-  document.getElementById('bal-v').textContent='$'+balance.toFixed(2);document.getElementById('bal-v').style.color=balance>=100?'#22c55e':'#f87171';
-  document.getElementById('tpnl-v').textContent=fmt(totalPnl);document.getElementById('tpnl-v').style.color=totalPnl>=0?'#22c55e':'#f87171';
-  document.getElementById('fpnl-v').textContent='$0.00';document.getElementById('fpnl-v').style.color='#a8a29e';
-  document.getElementById('wr-v').textContent=wr;document.getElementById('wr-v').style.color=wins/tradeCount>=.5?'#22c55e':'#f87171';
-  document.getElementById('btn-close').disabled=true;document.getElementById('btn-buy').disabled=false;document.getElementById('btn-sell').disabled=false;
-  document.getElementById('entry-v').textContent='—';document.getElementById('entry-s').textContent='No position';
-  document.getElementById('sl-v').textContent='—';document.getElementById('sl-s').textContent='—';
-  document.getElementById('tp-v').textContent='—';document.getElementById('tp-s').textContent='—';
-  document.getElementById('pos-bar').innerHTML=`<span style="font-size:10px;color:${pnl>=0?'#22c55e':'#f87171'}"><span class="sdot" style="background:#78716c"></span>CLOSED ${reason} · ${fmt(pnl)}</span><span style="font-size:9px;color:var(--color-text-secondary)">CD ${cooldownTicks} ticks</span>`;
-  addLog(`CLOSED ${reason} @ ${closeP.toFixed(2)} | P&L ${fmt(pnl)} | Bal $${balance.toFixed(2)} | WR ${wr}`,pnl>=0?'ok':'err');
-  updateAnalytics();updateHistory();clearChartLines();
+async function syncAccountBalance(){
+  try {
+    const d = await oandaRequest('GET', `/v3/accounts/${OANDA_ACCOUNT}/summary`);
+    if(d.account){
+      const nav = +parseFloat(d.account.NAV).toFixed(2);
+      balance = nav;
+      document.getElementById('bal-v').textContent = '$' + nav.toFixed(2);
+      document.getElementById('bal-v').style.color = '#22c55e';
+      document.getElementById('st-bal').textContent = '$' + nav.toFixed(2);
+      addLog('Account NAV: $' + nav.toFixed(2), 'inf');
+    }
+  } catch(e){ addLog('Balance sync error: ' + e.message, 'err'); }
+}
+
+// ====== TRADE ======
+async function openTrade(dir, src='manual'){
+  if(trade) return;
+
+  // Disable buttons immediately
+  document.getElementById('btn-buy').disabled  = true;
+  document.getElementById('btn-sell').disabled = true;
+  document.getElementById('btn-close').disabled = true;
+  addLog(`Placing ${dir} order on OANDA...`, 'inf');
+
+  const ep      = price;
+  const atr     = calcATR(priceHist);
+  const slDist  = Math.max(atr * 1.3, price * 0.004);
+  const tpDist  = slDist * rrMult;
+  const sl      = dir === 'BUY' ? +(ep - slDist).toFixed(2) : +(ep + slDist).toFixed(2);
+  const tp      = dir === 'BUY' ? +(ep + tpDist).toFixed(2) : +(ep - tpDist).toFixed(2);
+  const units   = dir === 'BUY' ? '1' : '-1'; // 1 unit XAU/USD ≈ 0.01 oz
+
+  try {
+    const body = {
+      order:{
+        type:           'MARKET',
+        instrument:     INSTRUMENT,
+        units:          units,
+        takeProfitOnFill:{  price: tp.toFixed(2) },
+        stopLossOnFill:{    price: sl.toFixed(2) }
+      }
+    };
+    const d = await oandaRequest('POST', `/v3/accounts/${OANDA_ACCOUNT}/orders`, body);
+    const filled = d.orderFillTransaction;
+    if(!filled) throw new Error('Order not filled: ' + JSON.stringify(d).slice(0,120));
+
+    oandaTradeId = filled.tradeOpened && filled.tradeOpened.tradeID;
+    const fillPrice = +parseFloat(filled.price).toFixed(2);
+
+    trade = { dir, ep: fillPrice, sl, tp, trailSL: sl };
+    tradeCount++;
+
+    const slUsd = (Math.abs(fillPrice - sl) * 0.01 * 100).toFixed(2);
+    const tpUsd = (Math.abs(tp - fillPrice) * 0.01 * 100).toFixed(2);
+
+    document.getElementById('trade-cnt').textContent = tradeCount;
+    document.getElementById('entry-v').textContent   = fillPrice.toFixed(2);
+    document.getElementById('entry-s').textContent   = dir + ' · ' + src.toUpperCase();
+    document.getElementById('sl-v').textContent      = sl.toFixed(2);
+    document.getElementById('sl-v').style.color      = '#f87171';
+    document.getElementById('sl-s').textContent      = '–$' + slUsd;
+    document.getElementById('tp-v').textContent      = tp.toFixed(2);
+    document.getElementById('tp-v').style.color      = '#22c55e';
+    document.getElementById('tp-s').textContent      = '+$' + tpUsd;
+    document.getElementById('btn-close').disabled    = false;
+    document.getElementById('pos-bar').innerHTML     = `<span style="font-size:10px;color:${dir==='BUY'?'#22c55e':'#f87171'}"><span class="sdot" style="background:${dir==='BUY'?'#22c55e':'#ef4444'}"></span>${dir} @ ${fillPrice.toFixed(2)} · SL ${sl.toFixed(2)} · TP ${tp.toFixed(2)}</span><span style="font-size:9px;color:var(--color-text-secondary)">${src} · OANDA #${oandaTradeId}</span>`;
+    addLog(`✅ FILLED ${dir} @ ${fillPrice.toFixed(2)} | SL ${sl.toFixed(2)} | TP ${tp.toFixed(2)} | ID #${oandaTradeId}`, dir==='BUY'?'ok':'wrn');
+
+  } catch(e){
+    addLog('❌ Order failed: ' + e.message, 'err');
+    document.getElementById('btn-buy').disabled  = false;
+    document.getElementById('btn-sell').disabled = false;
+  }
+}
+
+async function closeTrade(reason){
+  if(!trade) return;
+  const { dir, ep, tp } = trade;
+
+  addLog(`Closing trade on OANDA (${reason})...`, 'inf');
+  document.getElementById('btn-close').disabled = true;
+
+  try {
+    // Close the real OANDA trade
+    if(oandaTradeId){
+      await oandaRequest('PUT', `/v3/accounts/${OANDA_ACCOUNT}/trades/${oandaTradeId}/close`);
+    }
+
+    // Get real close price
+    let closeP = price;
+    if(reason === 'TP') closeP = tp;
+    else if(reason === 'SL') closeP = trade.trailSL;
+
+    const pnl = dir === 'BUY' ? (closeP - ep) * 0.01 * 100 : (ep - closeP) * 0.01 * 100;
+    totalPnl += pnl;
+    if(pnl > 0){ wins++; winCnt++; sumWin += pnl; if(pnl > bestWin) bestWin = pnl; }
+    else { lossCnt++; sumLoss += Math.abs(pnl); if(pnl < worstLoss) worstLoss = pnl; }
+
+    equityHist.push(+balance.toFixed(2));
+    tradeHistory.unshift({ n:tradeCount, dir, ep:ep.toFixed(2), cp:closeP.toFixed(2), reason, pnl:+pnl.toFixed(2), pips:+(Math.abs(closeP-ep)*10).toFixed(1) });
+
+    trade = null; oandaTradeId = null; cooldown = cooldownTicks;
+
+    const fmt = n => (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2);
+    const wr  = tradeCount > 0 ? Math.round(wins / tradeCount * 100) + '%' : '—';
+
+    // Sync real balance from OANDA
+    await syncAccountBalance();
+
+    document.getElementById('tpnl-v').textContent   = fmt(totalPnl);
+    document.getElementById('tpnl-v').style.color   = totalPnl >= 0 ? '#22c55e' : '#f87171';
+    document.getElementById('fpnl-v').textContent   = '$0.00';
+    document.getElementById('fpnl-v').style.color   = '#a8a29e';
+    document.getElementById('wr-v').textContent     = wr;
+    document.getElementById('wr-v').style.color     = wins / tradeCount >= 0.5 ? '#22c55e' : '#f87171';
+    document.getElementById('btn-close').disabled   = true;
+    document.getElementById('btn-buy').disabled     = false;
+    document.getElementById('btn-sell').disabled    = false;
+    document.getElementById('entry-v').textContent  = '—';
+    document.getElementById('entry-s').textContent  = 'No position';
+    document.getElementById('sl-v').textContent     = '—';
+    document.getElementById('sl-s').textContent     = '—';
+    document.getElementById('tp-v').textContent     = '—';
+    document.getElementById('tp-s').textContent     = '—';
+    document.getElementById('pos-bar').innerHTML    = `<span style="font-size:10px;color:${pnl>=0?'#22c55e':'#f87171'}"><span class="sdot" style="background:#78716c"></span>CLOSED ${reason} · ${fmt(pnl)}</span><span style="font-size:9px;color:var(--color-text-secondary)">CD ${cooldownTicks} ticks</span>`;
+    addLog(`✅ CLOSED ${reason} @ ${closeP.toFixed(2)} | P&L ${fmt(pnl)} | WR ${wr}`, pnl >= 0 ? 'ok' : 'err');
+    updateAnalytics(); updateHistory(); clearChartLines();
+
+  } catch(e){
+    addLog('❌ Close failed: ' + e.message, 'err');
+    document.getElementById('btn-close').disabled = false;
+  }
 }
 
 function clearChartLines(){if(!pChart)return;[1,2,3,4].forEach(i=>pChart.data.datasets[i].data=priceHist.map(()=>null));}
@@ -854,6 +949,7 @@ function quickAsk(q){document.getElementById('chat-in').value=q;switchTab('ai',d
 
 // Start — OANDA real-time stream + UI tick every 2s
 startStream();
+syncAccountBalance();
 setInterval(tick, 2000);
 tick();
 </script>
