@@ -1,4 +1,3 @@
-
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Courier New',monospace;background:transparent;font-size:11px}
@@ -625,18 +624,12 @@ function toggleSess(s){
 }
 function isSessionActive(){return Object.values(sessions).some(v=>v);}
 
-// ====== LIVE PRICE FEED ======
+// ====== LIVE PRICE FEED — Direct (GitHub Pages, no proxy needed) ======
 const TD_API_KEY = 'c430662a226d4f59b3502cab9a7d4531';
 let dayOpen    = null;
 let lastFetch  = 0;
 let fetchLock  = false;
 let fetchFails = 0;
-
-// Build a no-cache proxy URL using allorigins with timestamp cache-buster
-function proxyURL(endpoint){
-  const bust = '&_=' + Date.now();
-  return 'https://api.allorigins.win/get?url=' + encodeURIComponent(endpoint + bust);
-}
 
 async function fetchLivePrice(){
   if(fetchLock) return;
@@ -644,62 +637,31 @@ async function fetchLivePrice(){
   fetchLock = true;
   lastFetch = Date.now();
   try {
-    // Primary: Twelve Data
-    const endpoint = `https://api.twelvedata.com/price?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`;
-    const r    = await fetch(proxyURL(endpoint));
-    const wrap = await r.json();
-    const d    = JSON.parse(wrap.contents);
-
+    const r = await fetch(`https://api.twelvedata.com/price?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`);
+    const d = await r.json();
     if(d && d.price){
       const live = +parseFloat(d.price).toFixed(2);
-      if(live > 1000){ // gold is always >1000
+      if(live > 1000){
         prevPrice = price;
         price     = live;
         fetchFails = 0;
         document.getElementById('ldot').style.background = '#22c55e';
-        addLog(`LIVE $${live.toFixed(2)} · src:twelvedata`,'inf');
+        addLog(`LIVE $${live.toFixed(2)}`,'inf');
       } else {
         throw new Error('Price out of range: ' + live);
       }
     } else {
-      throw new Error(d && d.message ? d.message : 'No price field');
+      throw new Error(d.message || d.code || JSON.stringify(d).slice(0,80));
     }
-
-    // Day open for accurate daily % change (fetch once)
     if(!dayOpen){
-      const eq  = `https://api.twelvedata.com/quote?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`;
-      const r2  = await fetch(proxyURL(eq));
-      const w2  = await r2.json();
-      const d2  = JSON.parse(w2.contents);
+      const r2 = await fetch(`https://api.twelvedata.com/quote?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`);
+      const d2 = await r2.json();
       if(d2 && d2.open){ dayOpen = +parseFloat(d2.open).toFixed(2); addLog('Day open: $'+dayOpen,'inf'); }
     }
-
   } catch(e){
     fetchFails++;
-    addLog('TD error: ' + e.message + ' — trying backup','wrn');
-    document.getElementById('ldot').style.background = '#fbbf24';
-
-    // Backup: metals-api via allorigins (no key needed, XAU per USD)
-    try {
-      const backup = 'https://cdn.jsdelivr.net/gh/fawazahmed0/currency-api@1/latest/currencies/xau/usd.json';
-      const rb   = await fetch('https://api.allorigins.win/get?url=' + encodeURIComponent(backup + '?_=' + Date.now()));
-      const wb   = await rb.json();
-      const db   = JSON.parse(wb.contents);
-      // db.usd = price of 1 troy oz gold in USD
-      if(db && db.usd){
-        const live = +parseFloat(db.usd).toFixed(2);
-        if(live > 1000){
-          prevPrice = price;
-          price     = live;
-          document.getElementById('ldot').style.background = '#fbbf24'; // yellow = backup
-          addLog(`LIVE $${live.toFixed(2)} · src:backup`,'inf');
-        }
-      }
-    } catch(e2){
-      fetchFails++;
-      document.getElementById('ldot').style.background = '#ef4444';
-      addLog('All feeds failed ('+fetchFails+'): ' + e2.message,'err');
-    }
+    document.getElementById('ldot').style.background = '#ef4444';
+    addLog('Feed error('+fetchFails+'): ' + e.message,'err');
   }
   fetchLock = false;
 }
