@@ -168,7 +168,7 @@ tr:last-child td{border-bottom:none}
 <div class="topbar">
   <div>
     <div class="pair-name">XAU/USD</div>
-    <div class="pair-meta"><span class="sdot" id="ldot" style="background:#22c55e"></span><span id="mode-lbl">AUTO ACTIVE</span> · 0.01 LOT · $100</div>
+    <div class="pair-meta"><span class="sdot" id="ldot" style="background:#fbbf24"></span><span id="mode-lbl">CONNECTING...</span> · 0.01 LOT · $100</div>
   </div>
   <div style="text-align:right">
     <div class="price-main pu" id="main-price">4,532.10</div>
@@ -624,44 +624,107 @@ function toggleSess(s){
 }
 function isSessionActive(){return Object.values(sessions).some(v=>v);}
 
-// ====== LIVE PRICE FEED — Direct (GitHub Pages, no proxy needed) ======
-const TD_API_KEY = 'c430662a226d4f59b3502cab9a7d4531';
+// ====== OANDA REAL-TIME PRICE FEED ======
+const OANDA_TOKEN   = 'ac8ae5f574802eae7df75087450032c8-6417da222711dc976e62699cdb7daf85';
+const OANDA_ACCOUNT = '101-002-39393979-001';
+const OANDA_BASE    = 'https://api-fxtrade.oanda.com';
+const INSTRUMENT    = 'XAU_USD';
+
 let dayOpen    = null;
 let lastFetch  = 0;
 let fetchLock  = false;
 let fetchFails = 0;
+let streamReader = null;
 
+// ── Streaming (primary) ──────────────────────────────────────────
+function startStream(){
+  addLog('Connecting OANDA stream...','inf');
+  fetch(`${OANDA_BASE}/v3/accounts/${OANDA_ACCOUNT}/pricing/stream?instruments=${INSTRUMENT}`, {
+    headers:{ 'Authorization': 'Bearer ' + OANDA_TOKEN, 'Accept-Datetime-Format': 'UNIX' }
+  }).then(res => {
+    if(!res.ok){ throw new Error('Stream HTTP ' + res.status); }
+    document.getElementById('ldot').style.background = '#22c55e';
+    addLog('OANDA stream connected ✓','inf');
+    const reader = res.body.getReader();
+    streamReader = reader;
+    const decoder = new TextDecoder();
+    let buf = '';
+    function read(){
+      reader.read().then(({ done, value }) => {
+        if(done){ addLog('Stream ended — reconnecting...','wrn'); setTimeout(startStream, 3000); return; }
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop(); // keep incomplete line
+        lines.forEach(line => {
+          line = line.trim();
+          if(!line) return;
+          try {
+            const d = JSON.parse(line);
+            if(d.type === 'PRICE' && d.asks && d.bids){
+              const ask = +parseFloat(d.asks[0].price).toFixed(2);
+              const bid = +parseFloat(d.bids[0].price).toFixed(2);
+              const mid = +((ask + bid) / 2).toFixed(2);
+              if(mid > 1000){
+                prevPrice = price;
+                price     = mid;
+                fetchFails = 0;
+                if(!dayOpen) dayOpen = mid;
+                document.getElementById('ldot').style.background = '#22c55e';
+              }
+            } else if(d.type === 'HEARTBEAT'){
+              document.getElementById('ldot').style.background = '#22c55e';
+            }
+          } catch(e){ /* partial line, ignore */ }
+        });
+        read();
+      }).catch(e => {
+        addLog('Stream read error: ' + e.message + ' — reconnecting','err');
+        document.getElementById('ldot').style.background = '#ef4444';
+        setTimeout(startStream, 3000);
+      });
+    }
+    read();
+  }).catch(e => {
+    fetchFails++;
+    document.getElementById('ldot').style.background = '#ef4444';
+    addLog('Stream failed('+fetchFails+'): ' + e.message + ' — falling back to poll','err');
+    // Fall back to REST polling if stream fails
+    setInterval(fetchLivePrice, 5000);
+    fetchLivePrice();
+  });
+}
+
+// ── REST polling fallback (if streaming unavailable) ─────────────
 async function fetchLivePrice(){
   if(fetchLock) return;
-  if(Date.now() - lastFetch < 15000) return;
+  if(Date.now() - lastFetch < 5000) return;
   fetchLock = true;
   lastFetch = Date.now();
   try {
-    const r = await fetch(`https://api.twelvedata.com/price?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`);
+    const r = await fetch(
+      `${OANDA_BASE}/v3/accounts/${OANDA_ACCOUNT}/pricing?instruments=${INSTRUMENT}`,
+      { headers:{ 'Authorization': 'Bearer ' + OANDA_TOKEN } }
+    );
     const d = await r.json();
-    if(d && d.price){
-      const live = +parseFloat(d.price).toFixed(2);
-      if(live > 1000){
+    const p = d.prices && d.prices[0];
+    if(p && p.asks && p.bids){
+      const ask = +parseFloat(p.asks[0].price).toFixed(2);
+      const bid = +parseFloat(p.bids[0].price).toFixed(2);
+      const mid = +((ask + bid) / 2).toFixed(2);
+      if(mid > 1000){
         prevPrice = price;
-        price     = live;
-        fetchFails = 0;
+        price     = mid;
+        if(!dayOpen) dayOpen = mid;
         document.getElementById('ldot').style.background = '#22c55e';
-        addLog(`LIVE $${live.toFixed(2)}`,'inf');
-      } else {
-        throw new Error('Price out of range: ' + live);
+        addLog(`LIVE $${mid.toFixed(2)} bid:${bid} ask:${ask}`,'inf');
       }
     } else {
-      throw new Error(d.message || d.code || JSON.stringify(d).slice(0,80));
-    }
-    if(!dayOpen){
-      const r2 = await fetch(`https://api.twelvedata.com/quote?symbol=XAU%2FUSD&apikey=${TD_API_KEY}`);
-      const d2 = await r2.json();
-      if(d2 && d2.open){ dayOpen = +parseFloat(d2.open).toFixed(2); addLog('Day open: $'+dayOpen,'inf'); }
+      throw new Error(JSON.stringify(d).slice(0,100));
     }
   } catch(e){
     fetchFails++;
     document.getElementById('ldot').style.background = '#ef4444';
-    addLog('Feed error('+fetchFails+'): ' + e.message,'err');
+    addLog('Poll error('+fetchFails+'): ' + e.message,'err');
   }
   fetchLock = false;
 }
@@ -789,9 +852,8 @@ async function sendChat(){
 }
 function quickAsk(q){document.getElementById('chat-in').value=q;switchTab('ai',document.querySelector('.tab:last-child'));sendChat();}
 
-// Start — fetch live price immediately, tick every 2s for UI, fetch every 15s
-fetchLivePrice();
-setInterval(fetchLivePrice, 15000);
+// Start — OANDA real-time stream + UI tick every 2s
+startStream();
 setInterval(tick, 2000);
 tick();
 </script>
